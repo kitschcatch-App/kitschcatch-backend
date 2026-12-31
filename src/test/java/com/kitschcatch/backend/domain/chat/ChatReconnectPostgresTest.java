@@ -1,0 +1,276 @@
+// 실제 HTTP·STOMP 재접속 공백과 PostgreSQL 사용자 잠금의 메시지 저장 순서를 검증한다.
+package com.kitschcatch.backend.domain.chat;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+import com.kitschcatch.backend.domain.chat.dto.ChatMessageResponse;
+import com.kitschcatch.backend.domain.chat.entity.ChatMessage;
+import com.kitschcatch.backend.domain.chat.entity.ChatRoom;
+import com.kitschcatch.backend.domain.chat.entity.MessageType;
+import com.kitschcatch.backend.domain.chat.repository.ChatMessageRepository;
+import com.kitschcatch.backend.domain.chat.repository.ChatRoomRepository;
+import com.kitschcatch.backend.domain.chat.service.ChatMessageCommandService;
+import com.kitschcatch.backend.domain.chat.service.ChatMessageService;
+import com.kitschcatch.backend.domain.post.entity.*;
+import com.kitschcatch.backend.domain.post.repository.PostRepository;
+import com.kitschcatch.backend.domain.user.entity.AuthProvider;
+import com.kitschcatch.backend.domain.user.entity.User;
+import com.kitschcatch.backend.domain.user.repository.UserRepository;
+import com.kitschcatch.backend.global.security.JwtTokenProvider;
+import java.lang.reflect.Type;
+import java.sql.DriverManager;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.HttpHeaders;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.messaging.converter.SimpleMessageConverter;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.messaging.simp.stomp.*;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.socket.WebSocketHttpHeaders;
+import org.springframework.web.socket.client.standard.StandardWebSocketClient;
+import org.springframework.web.socket.messaging.WebSocketStompClient;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+@EnabledIfEnvironmentVariable(named = "CI_TEST_DB_URL", matches = "jdbc:postgresql:.*")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+    "spring.datasource.driver-class-name=org.postgresql.Driver", "spring.jpa.hibernate.ddl-auto=create",
+    "kakao.oauth.native-app-key=test-native-app-key", "app.orders.expiration-enabled=false",
+    "app.payments.recovery.enabled=false", "app.notifications.push.scan-delay=1h"
+})
+@DirtiesContext
+class ChatReconnectPostgresTest {
+    private static final String SCHEMA = "chat_" + UUID.randomUUID().toString().replace("-", "");
+    private static final String URL = System.getenv("CI_TEST_DB_URL");
+    private static final String USER = System.getenv().getOrDefault("CI_TEST_DB_USER", "postgres");
+    private static final String PASSWORD = System.getenv().getOrDefault("CI_TEST_DB_PASSWORD", "");
+
+    @DynamicPropertySource
+    static void database(DynamicPropertyRegistry registry) throws Exception {
+        try (var connection = DriverManager.getConnection(URL, USER, PASSWORD); var sql = connection.createStatement()) {
+            sql.execute("CREATE SCHEMA " + SCHEMA);
+        }
+        registry.add("spring.datasource.url", () -> URL);
+        registry.add("spring.datasource.username", () -> USER);
+        registry.add("spring.datasource.password", () -> PASSWORD);
+        registry.add("spring.datasource.hikari.schema", () -> SCHEMA);
+        registry.add("spring.jpa.properties.hibernate.default_schema", () -> SCHEMA);
+    }
+
+    @AfterAll
+    static void cleanSchema() throws Exception {
+        try (var connection = DriverManager.getConnection(URL, USER, PASSWORD); var sql = connection.createStatement()) {
+            sql.execute("DROP SCHEMA IF EXISTS " + SCHEMA + " CASCADE");
+        }
+    }
+
+    @LocalServerPort int port;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired UserRepository users;
+    @Autowired PostRepository posts;
+    @Autowired ChatRoomRepository rooms;
+    @Autowired ChatMessageRepository messages;
+    @Autowired ChatMessageService chat;
+    @Autowired ChatMessageCommandService images;
+    @Autowired JwtTokenProvider jwt;
+    @Autowired SimpMessagingTemplate broker;
+    @Autowired PlatformTransactionManager transactions;
+    @Autowired JsonMapper json;
+
+    private User buyer, seller;
+    private long room;
+    private RestClient http;
+
+    @BeforeEach
+    void setup() {
+        buyer = user();
+        seller = user();
+        Post post = posts.saveAndFlush(Post.builder().user(seller).title("검증 상품").description("테스트")
+            .price(12000L).productCategory(ProductCategory.GOODS).productCondition(ProductCondition.NEW)
+            .productStatus(ProductStatus.ON_SALE).build());
+        room = rooms.saveAndFlush(ChatRoom.create(post, buyer, seller)).getId();
+        http = RestClient.create("http://127.0.0.1:" + port);
+    }
+
+    private User user() {
+        String id = UUID.randomUUID().toString();
+        return users.saveAndFlush(User.builder().nickname("kakao-" + id).email(id + "@test.invalid")
+            .authProvider(AuthProvider.KAKAO).providerUserId(id).build());
+    }
+
+    @RepeatedTest(value = 10, name = "이력 조회 후 구독 공백 재현 {currentRepetition}/{totalRepetitions}")
+    void historyBeforeSubscriptionMissesOnlyTheGapMessage() throws Exception {
+        long before;
+        try (var first = new Receiver(buyer)) {
+            first.subscribeAndWait();
+            before = send("연결 중");
+            assertThat(first.receive()).isEqualTo(before);
+        }
+        long offline = send("연결 종료 중");
+        try (var next = new Receiver(buyer); var observer = new Receiver(seller)) {
+            observer.subscribeAndWait();
+            var snapshot = history();
+            assertThat(snapshot).containsExactlyInAnyOrder(before, offline);
+            long gap = send("조회 후 구독 전");
+            assertThat(observer.receive()).isEqualTo(gap);
+            next.subscribeAndWait();
+            long live = send("재구독 후");
+            Long received = next.receive();
+            assertThat(received).isEqualTo(live);
+            assertThat(next.received.poll(150, TimeUnit.MILLISECONDS)).isNull();
+
+            var stored = storedIds();
+            assertThat(stored).containsExactly(before, offline, gap, live);
+            assertThat(stored.stream().filter(id -> !snapshot.contains(id) && !id.equals(received)))
+                .containsExactly(gap);
+            assertThat(history()).containsExactlyInAnyOrderElementsOf(stored);
+        }
+    }
+
+    @Test
+    void subscriptionBeforeHistoryDeliversTheOverlapThroughBothChannels() throws Exception {
+        try (var receiver = new Receiver(buyer)) {
+            receiver.subscribeAndWait();
+            long overlap = send("구독 후 조회 전");
+            assertThat(history()).containsExactly(overlap);
+            assertThat(receiver.receive()).isEqualTo(overlap);
+            assertThat(storedIds()).containsExactly(overlap);
+        }
+    }
+
+    private long send(String text) {
+        return http.post().uri("/api/chat-rooms/{id}/messages/text", room)
+            .headers(h -> h.setBearerAuth(jwt.createAccessToken(seller.getId())))
+            .body(Map.of("content", text)).retrieve().body(JsonNode.class)
+            .required("data").required("messageId").asLong();
+    }
+
+    private List<Long> history() {
+        return http.get().uri("/api/chat-rooms/{id}/messages", room)
+            .headers(h -> h.setBearerAuth(jwt.createAccessToken(buyer.getId())))
+            .retrieve().body(JsonNode.class).required("data").values().stream()
+            .map(row -> row.required("messageId").asLong()).toList();
+    }
+
+    private List<Long> storedIds() {
+        return jdbc.queryForList("select id from chat_messages where chat_room_id = ? order by id", Long.class, room);
+    }
+
+    private final class Receiver implements AutoCloseable {
+        private final WebSocketStompClient client = new WebSocketStompClient(new StandardWebSocketClient());
+        private final StompSession session;
+        private final BlockingQueue<Long> received = new LinkedBlockingQueue<>();
+        private final CountDownLatch ready = new CountDownLatch(1);
+
+        Receiver(User user) throws Exception {
+            client.setMessageConverter(new SimpleMessageConverter());
+            var connect = new StompHeaders();
+            connect.set(HttpHeaders.AUTHORIZATION, "Bearer " + jwt.createAccessToken(user.getId()));
+            session = client.connectAsync("ws://127.0.0.1:" + port + "/ws/websocket",
+                new WebSocketHttpHeaders(), connect, new StompSessionHandlerAdapter() {}).get(10, TimeUnit.SECONDS);
+        }
+
+        void subscribeAndWait() {
+            String destination = "/sub/chat-rooms/" + room;
+            session.subscribe(destination, new StompFrameHandler() {
+                public Type getPayloadType(StompHeaders headers) { return byte[].class; }
+                public void handleFrame(StompHeaders headers, Object payload) {
+                    var frame = json.readTree((byte[]) payload);
+                    if (frame.has("probe")) ready.countDown();
+                    else received.add(frame.required("messageId").asLong());
+                }
+            });
+            // 테스트 방에서만 탐침을 보내 실제 구독 등록을 확인한다. 메시지 큐는 비우지 않는다.
+            await().atMost(Duration.ofSeconds(5)).until(() -> {
+                broker.convertAndSend(destination, json.createObjectNode().put("probe", true));
+                return ready.await(100, TimeUnit.MILLISECONDS);
+            });
+        }
+
+        Long receive() throws InterruptedException {
+            return received.poll(5, TimeUnit.SECONDS);
+        }
+
+        @Override public void close() {
+            if (session.isConnected()) session.disconnect();
+            client.stop();
+        }
+    }
+
+    @Test
+    void identityAloneAllowsLaterIdToCommitFirst() {
+        // 대조군에서만 서비스의 사용자 락을 우회하고 두 독립 트랜잭션의 커밋 순서를 뒤집는다.
+        var independent = new TransactionTemplate(transactions);
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        ChatRoom target = rooms.findById(room).orElseThrow();
+        long cursor = independent.execute(outer -> {
+            long earlier = messages.saveAndFlush(ChatMessage.createTextMessage(target, buyer, "먼저 발급")).getId();
+            long later = independent.execute(inner ->
+                messages.saveAndFlush(ChatMessage.createTextMessage(target, seller, "먼저 커밋")).getId());
+            assertThat(later).isGreaterThan(earlier);
+            List<Long> visible = independent.execute(reader -> storedIds());
+            assertThat(visible).containsExactly(later);
+            return later;
+        });
+        assertThat(storedIds()).hasSize(2).allMatch(id -> id <= cursor);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"TEXT,TEXT", "TEXT,IMAGE", "IMAGE,TEXT", "IMAGE,IMAGE"})
+    void oppositeSenderWaitsOnUsersBeforeAllocatingId(MessageType firstType, MessageType secondType) throws Exception {
+        var tx = new TransactionTemplate(transactions);
+        var secondPid = new CompletableFuture<Integer>();
+        var secondId = new FutureTask<Long>(() -> tx.execute(other -> {
+            secondPid.complete(backendPid());
+            return save(seller, secondType).messageId();
+        }));
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            long firstId = tx.execute(status -> {
+                int firstPid = backendPid();
+                long id = save(buyer, firstType).messageId();
+                executor.execute(secondId);
+                // 같은 방의 UPDATE 대기와 사용자 잠금 대기를 구분한다.
+                await().atMost(Duration.ofSeconds(5)).until(() -> jdbc.queryForObject("""
+                    select exists (select 1 from pg_stat_activity
+                        where pid = ? and ? = any(pg_blocking_pids(pid))
+                        and query ilike '%from %users %for %update%')
+                    """, Boolean.class, secondPid.get(3, TimeUnit.SECONDS), firstPid));
+                assertThat(jdbc.queryForObject("""
+                    select last_value from pg_sequences where schemaname = current_schema()
+                    and sequencename = 'chat_messages_id_seq'
+                    """, Long.class)).isEqualTo(id);
+                return id;
+            });
+            long nextId = secondId.get(10, TimeUnit.SECONDS);
+            assertThat(nextId).isGreaterThan(firstId);
+            assertThat(storedIds()).containsExactly(firstId, nextId);
+        }
+    }
+
+    private int backendPid() {
+        return jdbc.queryForObject("select pg_backend_pid()", Integer.class);
+    }
+
+    private ChatMessageResponse save(User sender, MessageType type) {
+        return type == MessageType.TEXT ? chat.sendTextMessage(sender.getId(), room, "동시 전송")
+            : images.saveImageMessage(sender.getId(), room, "https://example.invalid/image.png");
+    }
+}
