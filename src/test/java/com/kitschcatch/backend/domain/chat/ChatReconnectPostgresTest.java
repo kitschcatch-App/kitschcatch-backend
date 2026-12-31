@@ -100,25 +100,35 @@ class ChatReconnectPostgresTest {
     @Autowired JsonMapper json;
     @Autowired TaskScheduler messageBrokerTaskScheduler;
 
-    private User buyer, seller;
-    private long room;
-    private RestClient http;
+    User buyer, seller;
+    long room;
+    RestClient http;
 
     @BeforeEach
     void setup() {
         buyer = user();
         seller = user();
+        createRoom();
+        http = RestClient.create("http://127.0.0.1:" + port);
+    }
+
+    void createRoom() {
         Post post = posts.saveAndFlush(Post.builder().user(seller).title("검증 상품").description("테스트")
             .price(12000L).productCategory(ProductCategory.GOODS).productCondition(ProductCondition.NEW)
             .productStatus(ProductStatus.ON_SALE).build());
         room = rooms.saveAndFlush(ChatRoom.create(post, buyer, seller)).getId();
-        http = RestClient.create("http://127.0.0.1:" + port);
     }
 
     private User user() {
         String id = UUID.randomUUID().toString();
         return users.saveAndFlush(User.builder().nickname("kakao-" + id).email(id + "@test.invalid")
             .authProvider(AuthProvider.KAKAO).providerUserId(id).build());
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "CHAT_BENCHMARK", matches = "true")
+    void benchmarkReconnect() throws Exception {
+        new ChatSyncBenchmark(this).run();
     }
 
     @RepeatedTest(value = 10, name = "이력 조회 후 구독 공백 재현 {currentRepetition}/{totalRepetitions}")
@@ -349,7 +359,7 @@ class ChatReconnectPostgresTest {
         }
     }
 
-    private ChatMessageSyncResponse sync(long after, Long through, int size) {
+    ChatMessageSyncResponse sync(long after, Long through, int size) {
         String query = "afterMessageId=" + after + "&size=" + size
             + (through == null ? "" : "&throughMessageId=" + through);
         var data = syncRequest(buyer, query).retrieve().body(JsonNode.class).required("data");
@@ -369,7 +379,7 @@ class ChatReconnectPostgresTest {
             .headers(h -> h.setBearerAuth(jwt.createAccessToken(actor.getId())));
     }
 
-    private long send(String text) {
+    long send(String text) {
         return http.post().uri("/api/chat-rooms/{id}/messages/text", room)
             .headers(h -> h.setBearerAuth(jwt.createAccessToken(seller.getId())))
             .body(Map.of("content", text)).retrieve().body(JsonNode.class)
@@ -380,18 +390,18 @@ class ChatReconnectPostgresTest {
         return fullHistory().stream().map(ChatMessageResponse::messageId).toList();
     }
 
-    private List<ChatMessageResponse> fullHistory() {
+    List<ChatMessageResponse> fullHistory() {
         return http.get().uri("/api/chat-rooms/{id}/messages", room)
             .headers(h -> h.setBearerAuth(jwt.createAccessToken(buyer.getId())))
             .retrieve().body(JsonNode.class).required("data").values().stream()
             .map(row -> json.treeToValue(row, ChatMessageResponse.class)).toList();
     }
 
-    private List<Long> storedIds() {
+    List<Long> storedIds() {
         return jdbc.queryForList("select id from chat_messages where chat_room_id = ? order by id", Long.class, room);
     }
 
-    private final class Receiver implements AutoCloseable {
+    final class Receiver implements AutoCloseable {
         private final WebSocketStompClient client = new WebSocketStompClient(new StandardWebSocketClient());
         private final StompSession session;
         private final BlockingQueue<Long> received = new LinkedBlockingQueue<>();
