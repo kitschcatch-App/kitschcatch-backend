@@ -3,6 +3,7 @@ package com.kitschcatch.backend.domain.chat.service;
 import com.kitschcatch.backend.domain.notification.NotificationEvents;
 import com.kitschcatch.backend.domain.chat.dto.ChatImageUploadUrl;
 import com.kitschcatch.backend.domain.chat.dto.ChatMessageResponse;
+import com.kitschcatch.backend.domain.chat.dto.ChatMessageSyncResponse;
 import com.kitschcatch.backend.domain.chat.dto.ChatReadResponse;
 import com.kitschcatch.backend.domain.chat.entity.ChatMessage;
 import com.kitschcatch.backend.domain.chat.entity.ChatRoom;
@@ -20,6 +21,7 @@ import java.util.List;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.Limit;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -56,6 +58,27 @@ public class ChatMessageService {
 			.map(ChatMessageResponse::from)
 			.toList();
 	}
+
+    @Transactional(readOnly = true)
+    public ChatMessageSyncResponse syncMessages(Long userId, Long roomId, long after, Long through, int size) {
+        validateChatRoomParticipant(getChatRoom(roomId), userId);
+        if (size < 1 || size > 100) throw new BusinessException(ErrorCode.INVALID_INPUT_VALUE);
+        if (after < 0 || (through != null && (through <= 0 || through < after))
+                || (after > 0 && !chatMessageRepository.existsByChatRoomIdAndId(roomId, after))
+                || (through != null && !chatMessageRepository.existsByChatRoomIdAndId(roomId, through))) {
+            throw new BusinessException(ErrorCode.CHAT_SYNC_CURSOR_INVALID);
+        }
+
+        // 첫 페이지에서만 상한을 정한다. 이후 발행된 메시지는 실시간 버퍼와 다음 동기화가 맡는다.
+        long upper = through == null ? chatMessageRepository.latestMessageId(roomId) : through;
+        if (after == upper) return new ChatMessageSyncResponse(List.of(), after, upper, false);
+
+        var page = chatMessageRepository.findSyncPage(roomId, after, upper, Limit.of(size)).stream()
+            .map(ChatMessageResponse::from).toList();
+        if (page.isEmpty()) throw new BusinessException(ErrorCode.CHAT_SYNC_CURSOR_INVALID);
+        long next = page.getLast().messageId();
+        return new ChatMessageSyncResponse(page, next, upper, next < upper);
+    }
 
 	// 텍스트 메세지 저장
 	@Transactional
