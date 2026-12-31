@@ -2,6 +2,7 @@ package com.kitschcatch.backend.domain.chat.repository;
 
 import com.kitschcatch.backend.domain.chat.entity.ChatMessage;
 import java.util.List;
+import org.springframework.data.domain.Limit;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
@@ -12,6 +13,20 @@ public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> 
 
 	@EntityGraph(attributePaths = {"chatRoom", "sender"})
 	List<ChatMessage> findByChatRoomIdOrderByCreatedAtAscIdAsc(Long chatRoomId);
+
+    boolean existsByChatRoomIdAndId(Long chatRoomId, Long id);
+
+    @Query("select coalesce(max(m.id), 0L) from ChatMessage m where m.chatRoom.id = :roomId")
+    long latestMessageId(@Param("roomId") long roomId);
+
+    @EntityGraph(attributePaths = {"chatRoom", "sender"})
+    @Query("""
+        select m from ChatMessage m
+        where m.chatRoom.id = :roomId and m.id > :after and m.id <= :through
+        order by m.id
+        """)
+    List<ChatMessage> findSyncPage(@Param("roomId") long roomId, @Param("after") long after,
+        @Param("through") long through, Limit limit);
 
     // 채팅방별 미읽음 수와 두 방향의 차단 상태를 한 번에 조회한다.
     @Query("""

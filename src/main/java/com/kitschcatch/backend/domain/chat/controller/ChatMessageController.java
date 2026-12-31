@@ -18,6 +18,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -67,6 +68,22 @@ public class ChatMessageController {
 	) {
 		return ApiResponse.success(chatMessageService.getMessages(user.userId(), chatRoomId));
 	}
+
+    @GetMapping("/sync")
+    @Operation(summary = "채팅 메시지 증분 동기화", description = "구독 확인 후 호출합니다. 다음 페이지에는 직전 응답의 nextAfterMessageId와 throughMessageId를 전달합니다.")
+    public ApiResponse<ChatMessageSyncResponse> syncMessages(
+            @AuthenticationPrincipal AuthenticatedUser user,
+            @PathVariable Long chatRoomId,
+            @Parameter(description = "마지막 동기화 완료 ID 또는 이전 페이지의 마지막 ID. 처음은 0")
+            @RequestParam(defaultValue = "0") long afterMessageId,
+            @Parameter(description = "첫 요청에서는 생략하고 이후 페이지에서 같은 값을 유지")
+            @RequestParam(required = false) Long throughMessageId,
+            @Parameter(description = "페이지당 1~100건")
+            @RequestParam(defaultValue = "100") int size
+    ) {
+        return ApiResponse.success(chatMessageService.syncMessages(
+            user.userId(), chatRoomId, afterMessageId, throughMessageId, size));
+    }
 
 	@PostMapping("/images/upload-url")
 	@Operation(

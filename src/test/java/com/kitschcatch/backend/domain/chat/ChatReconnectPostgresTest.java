@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import com.kitschcatch.backend.domain.chat.dto.ChatMessageResponse;
+import com.kitschcatch.backend.domain.chat.dto.ChatMessageSyncResponse;
 import com.kitschcatch.backend.domain.chat.entity.ChatMessage;
 import com.kitschcatch.backend.domain.chat.entity.ChatRoom;
 import com.kitschcatch.backend.domain.chat.entity.MessageType;
@@ -19,6 +20,7 @@ import com.kitschcatch.backend.domain.user.entity.User;
 import com.kitschcatch.backend.domain.user.repository.UserRepository;
 import com.kitschcatch.backend.global.security.JwtTokenProvider;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.List;
@@ -215,6 +217,156 @@ class ChatReconnectPostgresTest {
             client.complete(current, snapshot);
             assertThat(client.ids()).containsExactly(offline, buffered);
         }
+    }
+
+    @RepeatedTest(10)
+    void incrementalReconnectFreezesUpperBoundAndDoesNotAdvanceCursorFromLiveFrames() throws Exception {
+        var client = new ChatSyncClient();
+        long known = send("이미 동기화");
+        int initial = client.reconnect();
+        try (var first = new Receiver(buyer)) {
+            first.subscribeWithReceipt(message -> client.receive(initial, message));
+            client.complete(initial, fullHistory());
+        }
+        long offline = send("연결 종료 중");
+        long image = images.saveImageMessage(buyer.getId(), room, "https://example.invalid/image.png").messageId();
+        int current = client.reconnect();
+        try (var next = new Receiver(buyer)) {
+            next.subscribeWithReceipt(message -> client.receive(current, message));
+            long overlap = send("구독 확인 후 조회 전");
+            assertThat(next.receive()).isEqualTo(overlap);
+            var firstPage = sync(client.cursor(), null, 2);
+            assertThat(firstPage.messages()).extracting(ChatMessageResponse::messageId).containsExactly(offline, image);
+            assertThat(firstPage.hasNext()).isTrue();
+            assertThat(firstPage.throughMessageId()).isEqualTo(overlap);
+            client.acceptPage(current, firstPage);
+            assertThat(client.cursor()).isEqualTo(known);
+            assertThat(client.ids()).containsExactly(known);
+
+            long buffered = send("페이지 사이");
+            assertThat(next.receive()).isEqualTo(buffered);
+            var lastPage = sync(firstPage.nextAfterMessageId(), firstPage.throughMessageId(), 2);
+            assertThat(lastPage.messages()).extracting(ChatMessageResponse::messageId).containsExactly(overlap);
+            assertThat(lastPage.hasNext()).isFalse();
+            client.acceptPage(current, lastPage);
+            long live = send("병합 후");
+            assertThat(next.receive()).isEqualTo(live);
+            assertThat(client.ids()).containsExactlyElementsOf(storedIds());
+            assertThat(client.cursor()).isEqualTo(overlap);
+            var catchUp = sync(client.cursor(), null, 2);
+            assertThat(catchUp.messages()).extracting(ChatMessageResponse::messageId).containsExactly(buffered, live);
+            assertThat(catchUp.hasNext()).isFalse();
+        }
+    }
+
+    @Test
+    void interruptedPageRestartsFromLastCompletedCursorAndIgnoresLateResult() {
+        var client = new ChatSyncClient();
+        long one = send("첫 페이지");
+        long two = send("두 번째 페이지");
+        int old = client.reconnect();
+        var first = sync(0, null, 1);
+        client.acceptPage(old, first);
+        var delayed = sync(first.nextAfterMessageId(), first.throughMessageId(), 1);
+        int retry = client.reconnect();
+        client.acceptPage(old, delayed);
+        assertThat(client.cursor()).isZero();
+        assertThat(client.ids()).isEmpty();
+        client.acceptPage(retry, sync(client.cursor(), null, 100));
+        assertThat(client.ids()).containsExactly(one, two);
+        assertThat(client.cursor()).isEqualTo(two);
+        assertThat(sync(two, null, 1)).isEqualTo(new ChatMessageSyncResponse(List.of(), two, two, false));
+    }
+
+    @Test
+    void syncChecksMembershipAndRejectsMissingOrForeignCursors() {
+        assertThat(sync(0, null, 100)).isEqualTo(new ChatMessageSyncResponse(List.of(), 0, 0, false));
+        var other = rooms.saveAndFlush(ChatRoom.create(posts.saveAndFlush(Post.builder().user(seller)
+            .title("다른 상품").description("테스트").price(100L).productCategory(ProductCategory.GOODS)
+            .productCondition(ProductCondition.NEW).productStatus(ProductStatus.ON_SALE).build()), buyer, seller));
+        long one = send("첫 메시지");
+        long foreign = chat.sendTextMessage(seller.getId(), other.getId(), "다른 방").messageId();
+        long two = send("두 번째");
+        assertThat(sync(one, null, 1).messages()).extracting(ChatMessageResponse::messageId).containsExactly(two);
+        for (var query : List.of("afterMessageId=" + foreign, "throughMessageId=" + foreign,
+                "afterMessageId=-1", "afterMessageId=" + Long.MAX_VALUE, "throughMessageId=0",
+                "afterMessageId=" + two + "&throughMessageId=" + one)) {
+            assertSyncError(buyer, query, 400, "CHAT_009");
+        }
+        assertSyncError(user(), "afterMessageId=" + foreign, 403, "CHAT_003");
+        assertSyncError(buyer, "size=0", 400, "COMMON_001");
+        assertSyncError(buyer, "size=101", 400, "COMMON_001");
+        assertThat(fullHistory()).extracting(ChatMessageResponse::messageId).containsExactly(one, two);
+    }
+
+    @Test
+    void defaultPageSizeCapsTheResponseAndTheLastPageContainsOnlyTheRemainder() {
+        jdbc.update("""
+            insert into chat_messages (chat_room_id, sender_id, message_type, content, is_read, created_at)
+            select ?, ?, 'TEXT', '페이지 경계', false, current_timestamp from generate_series(1, 101)
+            """, room, seller.getId());
+        var ids = storedIds();
+        var data = syncRequest(buyer, "").retrieve().body(JsonNode.class).required("data");
+        var first = json.treeToValue(data, ChatMessageSyncResponse.class);
+        assertThat(first.messages()).extracting(ChatMessageResponse::messageId)
+            .containsExactlyElementsOf(ids.subList(0, 100));
+        assertThat(first.nextAfterMessageId()).isEqualTo(ids.get(99));
+        assertThat(first.hasNext()).isTrue();
+        var last = sync(first.nextAfterMessageId(), first.throughMessageId(), 100);
+        assertThat(last.messages()).extracting(ChatMessageResponse::messageId).containsExactly(ids.getLast());
+        assertThat(last.hasNext()).isFalse();
+    }
+
+    @Test
+    void invalidCursorFallsBackToFullHistoryWhileStillBuffering() throws Exception {
+        var client = new ChatSyncClient();
+        int current = client.reconnect();
+        long old = send("복구 대상");
+        try (var receiver = new Receiver(buyer)) {
+            receiver.subscribeWithReceipt(message -> client.receive(current, message));
+            assertSyncError(buyer, "afterMessageId=" + Long.MAX_VALUE, 400, "CHAT_009");
+            var history = fullHistory();
+            long buffered = send("복구 중");
+            assertThat(receiver.receive()).isEqualTo(buffered);
+            client.complete(current, history);
+            assertThat(client.ids()).containsExactly(old, buffered);
+            assertThat(client.cursor()).isEqualTo(old);
+        }
+    }
+
+    @Test
+    void manualIndexCanBeInstalledTwiceOnAnExistingTable() throws Exception {
+        try (var file = getClass().getResourceAsStream("/db/manual/chat_message_sync_index.sql")) {
+            String sql = new String(file.readAllBytes(), StandardCharsets.UTF_8);
+            jdbc.execute("drop index idx_chat_messages_room_id_id");
+            jdbc.execute(sql);
+            jdbc.execute(sql);
+            assertThat(jdbc.queryForObject("""
+                select pg_get_indexdef(indexrelid) from pg_index
+                where indexrelid = 'idx_chat_messages_room_id_id'::regclass
+                and indrelid = 'chat_messages'::regclass and indisvalid
+                """, String.class)).endsWith("(chat_room_id, id)");
+        }
+    }
+
+    private ChatMessageSyncResponse sync(long after, Long through, int size) {
+        String query = "afterMessageId=" + after + "&size=" + size
+            + (through == null ? "" : "&throughMessageId=" + through);
+        var data = syncRequest(buyer, query).retrieve().body(JsonNode.class).required("data");
+        return json.treeToValue(data, ChatMessageSyncResponse.class);
+    }
+
+    private void assertSyncError(User actor, String query, int status, String code) {
+        syncRequest(actor, query).exchange((request, response) -> {
+            assertThat(response.getStatusCode().value()).isEqualTo(status);
+            assertThat(response.bodyTo(JsonNode.class).required("error").required("code").asString()).isEqualTo(code);
+            return null;
+        });
+    }
+
+    private RestClient.RequestHeadersSpec<?> syncRequest(User actor, String query) {
+        return http.get().uri("/api/chat-rooms/{id}/messages/sync?" + query, room)
+            .headers(h -> h.setBearerAuth(jwt.createAccessToken(actor.getId())));
     }
 
     private long send(String text) {

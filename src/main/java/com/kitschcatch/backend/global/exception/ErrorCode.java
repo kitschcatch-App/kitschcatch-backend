@@ -82,6 +82,7 @@ public enum ErrorCode {
 	CHAT_IMAGE_INVALID(HttpStatus.BAD_REQUEST, "CHAT_006","지원하지 않는 채팅 이미지 형식입니다."),
 	CHAT_IMAGE_NOT_FOUND(HttpStatus.BAD_REQUEST, "CHAT_007","업로드된 채팅 이미지를 찾을 수 없습니다."),
 	CHAT_IMAGE_FORBIDDEN(HttpStatus.FORBIDDEN, "CHAT_008","사용할 수 없는 채팅 이미지입니다."),
+	CHAT_SYNC_CURSOR_INVALID(HttpStatus.BAD_REQUEST, "CHAT_009", "채팅방 동기화 기준이 유효하지 않습니다. 처음부터 다시 조회해 주세요."),
 
 	ORDER_NOT_FOUND(HttpStatus.NOT_FOUND, "ORDER_001", "주문을 찾을 수 없습니다."),
 	ORDER_RESERVATION_INVALID(HttpStatus.CONFLICT, "ORDER_002", "유효한 상품 예약이 아닙니다."),
