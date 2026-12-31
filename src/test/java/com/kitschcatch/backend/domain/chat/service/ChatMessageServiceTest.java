@@ -90,7 +90,7 @@ class ChatMessageServiceTest {
 		ReflectionTestUtils.setField(secondMessage, "createdAt", LocalDateTime.of(2026, 5, 24, 20, 1));
 
 		when(chatRoomRepository.findChatRoomById(100L)).thenReturn(Optional.of(chatRoom));
-		when(chatMessageRepository.findByChatRoomIdOrderByCreatedAtAsc(100L))
+		when(chatMessageRepository.findByChatRoomIdOrderByCreatedAtAscIdAsc(100L))
 			.thenReturn(List.of(firstMessage, secondMessage));
 
 		List<ChatMessageResponse> responses = chatMessageService.getMessages(1L, 100L);

@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -37,6 +38,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.messaging.converter.SimpleMessageConverter;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.messaging.simp.stomp.*;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -94,6 +96,7 @@ class ChatReconnectPostgresTest {
     @Autowired SimpMessagingTemplate broker;
     @Autowired PlatformTransactionManager transactions;
     @Autowired JsonMapper json;
+    @Autowired TaskScheduler messageBrokerTaskScheduler;
 
     private User buyer, seller;
     private long room;
@@ -148,11 +151,69 @@ class ChatReconnectPostgresTest {
     @Test
     void subscriptionBeforeHistoryDeliversTheOverlapThroughBothChannels() throws Exception {
         try (var receiver = new Receiver(buyer)) {
-            receiver.subscribeAndWait();
+            receiver.subscribeWithReceipt(message -> {});
             long overlap = send("구독 후 조회 전");
             assertThat(history()).containsExactly(overlap);
             assertThat(receiver.receive()).isEqualTo(overlap);
             assertThat(storedIds()).containsExactly(overlap);
+        }
+    }
+
+    @RepeatedTest(value = 10, name = "구독 확인 후 이력 병합 {currentRepetition}/{totalRepetitions}")
+    void reconnectMergesHistoryAndBufferedMessagesExactlyOnce() throws Exception {
+        var client = new ChatSyncClient();
+        int initial = client.reconnect();
+        try (var first = new Receiver(buyer)) {
+            first.subscribeWithReceipt(message -> client.receive(initial, message));
+            client.complete(initial, fullHistory());
+            long before = send("연결 중");
+            assertThat(first.receive()).isEqualTo(before);
+            assertThat(client.ids()).containsExactly(before);
+        }
+        send("연결 종료 중");
+        int current = client.reconnect();
+        try (var next = new Receiver(buyer)) {
+            next.subscribeWithReceipt(message -> client.receive(current, message));
+            long overlap = send("구독 확인 후 조회 전");
+            assertThat(next.receive()).isEqualTo(overlap);
+            var snapshot = fullHistory();
+            assertThat(snapshot).extracting(ChatMessageResponse::messageId).contains(overlap);
+
+            // 조회 결과가 도착했지만 아직 병합하지 않은 동안 PR 1과 같은 공백 메시지를 보낸다.
+            long gap = send("조회 후 병합 전");
+            assertThat(next.receive()).isEqualTo(gap);
+            client.complete(current, snapshot);
+            long live = send("병합 후");
+            assertThat(next.receive()).isEqualTo(live);
+            assertThat(storedIds()).hasSize(5);
+            assertThat(client.ids()).containsExactlyElementsOf(storedIds());
+        }
+    }
+
+    @Test
+    void retryDiscardsStaleHistoryAndFramesFromPreviousConnection() throws Exception {
+        var client = new ChatSyncClient();
+        int previous = client.reconnect();
+        List<ChatMessageResponse> stale;
+        try (var first = new Receiver(buyer)) {
+            first.subscribeWithReceipt(message -> client.receive(previous, message));
+            stale = fullHistory();
+        }
+        long offline = send("재시도 전");
+        int current = client.reconnect();
+        try (var retry = new Receiver(buyer)) {
+            retry.subscribeWithReceipt(message -> client.receive(current, message));
+            var snapshot = fullHistory();
+            long buffered = send("재시도 중");
+            assertThat(retry.receive()).isEqualTo(buffered);
+            // 오래된 프레임은 현재 이력에 없는 ID로 만들어 잘못된 병합을 감지한다.
+            var staleFrame = json.valueToTree(snapshot.getFirst());
+            ((tools.jackson.databind.node.ObjectNode) staleFrame).put("messageId", Long.MAX_VALUE);
+            client.receive(previous, json.treeToValue(staleFrame, ChatMessageResponse.class));
+            client.complete(previous, stale);
+            assertThat(client.ids()).isEmpty();
+            client.complete(current, snapshot);
+            assertThat(client.ids()).containsExactly(offline, buffered);
         }
     }
 
@@ -164,10 +225,14 @@ class ChatReconnectPostgresTest {
     }
 
     private List<Long> history() {
+        return fullHistory().stream().map(ChatMessageResponse::messageId).toList();
+    }
+
+    private List<ChatMessageResponse> fullHistory() {
         return http.get().uri("/api/chat-rooms/{id}/messages", room)
             .headers(h -> h.setBearerAuth(jwt.createAccessToken(buyer.getId())))
             .retrieve().body(JsonNode.class).required("data").values().stream()
-            .map(row -> row.required("messageId").asLong()).toList();
+            .map(row -> json.treeToValue(row, ChatMessageResponse.class)).toList();
     }
 
     private List<Long> storedIds() {
@@ -181,11 +246,28 @@ class ChatReconnectPostgresTest {
         private final CountDownLatch ready = new CountDownLatch(1);
 
         Receiver(User user) throws Exception {
+            client.setTaskScheduler(messageBrokerTaskScheduler);
             client.setMessageConverter(new SimpleMessageConverter());
             var connect = new StompHeaders();
             connect.set(HttpHeaders.AUTHORIZATION, "Bearer " + jwt.createAccessToken(user.getId()));
             session = client.connectAsync("ws://127.0.0.1:" + port + "/ws/websocket",
                 new WebSocketHttpHeaders(), connect, new StompSessionHandlerAdapter() {}).get(10, TimeUnit.SECONDS);
+        }
+
+        void subscribeWithReceipt(Consumer<ChatMessageResponse> onMessage) throws Exception {
+            var headers = new StompHeaders();
+            headers.setDestination("/sub/chat-rooms/" + room);
+            headers.setReceipt(UUID.randomUUID().toString());
+            var confirmed = new CompletableFuture<String>();
+            session.subscribe(headers, new StompFrameHandler() {
+                public Type getPayloadType(StompHeaders headers) { return byte[].class; }
+                public void handleFrame(StompHeaders headers, Object payload) {
+                    var message = json.readValue((byte[]) payload, ChatMessageResponse.class);
+                    onMessage.accept(message);
+                    received.add(message.messageId());
+                }
+            }).addReceiptTask(response -> confirmed.complete(response.getReceiptId()));
+            assertThat(confirmed.get(5, TimeUnit.SECONDS)).isEqualTo(headers.getReceipt());
         }
 
         void subscribeAndWait() {

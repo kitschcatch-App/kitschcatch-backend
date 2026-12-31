@@ -40,6 +40,24 @@ class ChatMessageRepositoryTest {
 	private EntityManager entityManager;
 
     @Test
+    void ordersByCreatedAtThenIdForEqualTimestamps() {
+        User buyer = saveUser("buyer", "buyer@test.invalid", "sort-buyer");
+        User seller = saveUser("seller", "seller@test.invalid", "sort-seller");
+        ChatRoom room = saveChatRoom(savePost(seller, "정렬"), buyer, seller);
+        var first = saveMessage(room, buyer, "첫 번째", false);
+        var second = saveMessage(room, seller, "두 번째", false);
+        var earlier = saveMessage(room, buyer, "이전 시각", false);
+        entityManager.flush();
+        var time = LocalDateTime.of(2026, 6, 1, 12, 0);
+        updateCreatedAt(second.getId(), time);
+        updateCreatedAt(first.getId(), time);
+        updateCreatedAt(earlier.getId(), time.minusSeconds(1));
+        entityManager.clear();
+        assertThat(chatMessageRepository.findByChatRoomIdOrderByCreatedAtAscIdAsc(room.getId()))
+            .extracting(ChatMessage::getId).containsExactly(earlier.getId(), first.getId(), second.getId());
+    }
+
+    @Test
     void aggregatesOnlyOpponentUnreadMessagesInRequestedRooms() {
         User me = saveUser("me", "batch@test.invalid", "batch-me");
         User other = saveUser("other", "other@test.invalid", "batch-other");

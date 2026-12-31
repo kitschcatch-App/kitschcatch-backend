@@ -11,7 +11,7 @@ import org.springframework.data.repository.query.Param;
 public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> {
 
 	@EntityGraph(attributePaths = {"chatRoom", "sender"})
-	List<ChatMessage> findByChatRoomIdOrderByCreatedAtAsc(Long chatRoomId);
+	List<ChatMessage> findByChatRoomIdOrderByCreatedAtAscIdAsc(Long chatRoomId);
 
     // 채팅방별 미읽음 수와 두 방향의 차단 상태를 한 번에 조회한다.
     @Query("""
