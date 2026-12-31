@@ -634,6 +634,7 @@
 ["constraint","users","uk_users_auth_provider_provider_user_id","UNIQUE (auth_provider, provider_user_id)",true]
 ["constraint","users","users_pkey","PRIMARY KEY (id)",true]
 ["index","chat_messages","chat_messages_pkey","CREATE UNIQUE INDEX chat_messages_pkey ON public.chat_messages USING btree (id)"]
+["index","chat_messages","idx_chat_messages_room_id_id","CREATE INDEX idx_chat_messages_room_id_id ON public.chat_messages USING btree (chat_room_id, id)"]
 ["index","chat_rooms","chat_rooms_pkey","CREATE UNIQUE INDEX chat_rooms_pkey ON public.chat_rooms USING btree (id)"]
 ["index","chat_rooms","ix_chat_rooms_participants","CREATE INDEX ix_chat_rooms_participants ON public.chat_rooms USING btree (buyer_id, seller_id)"]
 ["index","chat_rooms","uk_chat_rooms_post_buyer_seller","CREATE UNIQUE INDEX uk_chat_rooms_post_buyer_seller ON public.chat_rooms USING btree (post_id, buyer_id, seller_id)"]
