@@ -52,7 +52,7 @@ public class ChatMessageService {
 		// 채팅방 참여자인지 확인
 		validateChatRoomParticipant(chatRoom, userId);
 		// 해당 채팅방의 메세지를 오름차순으로 조회
-		return chatMessageRepository.findByChatRoomIdOrderByCreatedAtAsc(chatRoomId).stream()
+		return chatMessageRepository.findByChatRoomIdOrderByCreatedAtAscIdAsc(chatRoomId).stream()
 			.map(ChatMessageResponse::from)
 			.toList();
 	}
